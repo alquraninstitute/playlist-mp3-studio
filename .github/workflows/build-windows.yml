@@ -1,0 +1,38 @@
+name: Build Windows EXE
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install packages
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+      - name: Download FFmpeg (BtbN win64 gpl)
+        shell: pwsh
+        run: |
+          $r = Invoke-RestMethod 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest'
+          $a = $r.assets | Where-Object {$_.name -match 'win64-gpl.zip$'} | Select-Object -First 1
+          Invoke-WebRequest $a.browser_download_url -OutFile ffmpeg.zip
+          Expand-Archive -Force ffmpeg.zip ffmpeg-unpack
+          New-Item -ItemType Directory -Force tools/ffmpeg/bin | Out-Null
+          Get-ChildItem ffmpeg-unpack -Filter ffmpeg.exe -Recurse | Select-Object -First 1 | Copy-Item -Destination tools/ffmpeg/bin/ffmpeg.exe
+          Get-ChildItem ffmpeg-unpack -Filter ffprobe.exe -Recurse | Select-Object -First 1 | Copy-Item -Destination tools/ffmpeg/bin/ffprobe.exe
+      - name: Build EXE
+        run: >
+          python -m PyInstaller --noconfirm --clean --onefile --windowed
+          --name "Playlist MP3 Studio" --icon icon.ico --collect-all yt_dlp
+          --add-binary "tools/ffmpeg/bin/ffmpeg.exe;."
+          --add-binary "tools/ffmpeg/bin/ffprobe.exe;."
+          app.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Playlist-MP3-Studio-Windows
+          path: dist/Playlist MP3 Studio.exe
