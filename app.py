@@ -1,4 +1,4 @@
-"""Playlist MP3 Studio — convert authorized playlist audio to separate MP3 files.
+"""Playlist MP3 Studio — save an authorized playlist as MP3 audio or MP4 video.
 
 Use only for videos you own or have explicit permission to download and
 convert. This app does not bypass DRM, private-video controls, or any other
@@ -15,13 +15,19 @@ from pathlib import Path
 from PySide6.QtCore import QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QGroupBox,
+    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
+    QPushButton, QRadioButton, QTableWidget, QTableWidgetItem, QTextEdit,
+    QVBoxLayout, QWidget,
+)
+
+from modes import (
+    AUDIO_QUALITIES, COMPLETION_POSTPROCESSOR, MODE_AUDIO, MODE_VIDEO,
+    VIDEO_QUALITIES, build_ydl_options,
 )
 
 APP_NAME = "Playlist MP3 Studio"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 
 def history_db_path() -> Path:
@@ -30,19 +36,24 @@ def history_db_path() -> Path:
     return base / "history.db"
 
 
-def record_history(url: str, folder: str, quality: str, result: str) -> None:
+def record_history(url: str, folder: str, quality: str, result: str,
+                   mode: str = MODE_AUDIO) -> None:
     try:
         with sqlite3.connect(history_db_path()) as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS history "
                 "(id INTEGER PRIMARY KEY, when_ TEXT, url TEXT, folder TEXT, "
-                "quality TEXT, result TEXT)"
+                "quality TEXT, result TEXT, mode TEXT)"
             )
+            try:  # older databases have no mode column yet
+                conn.execute("ALTER TABLE history ADD COLUMN mode TEXT")
+            except sqlite3.OperationalError:
+                pass
             conn.execute(
-                "INSERT INTO history (when_, url, folder, quality, result) "
-                "VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO history (when_, url, folder, quality, result, mode) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (datetime.now().isoformat(timespec="seconds"), url, folder,
-                 quality, result),
+                 quality, result, mode),
             )
     except Exception:
         pass  # history is optional; never block conversion
@@ -98,11 +109,12 @@ class DownloadWorker(QThread):
     finished_ok = Signal(str)
     failed = Signal(str)
 
-    def __init__(self, url, folder, quality, total_hint=0):
+    def __init__(self, url, folder, quality, total_hint=0, mode=MODE_AUDIO):
         super().__init__()
         self.url = url
         self.folder = folder
         self.quality = quality
+        self.mode = mode
         self.total_hint = total_hint
         self.cancel_requested = False
         self._pause_event = threading.Event()
@@ -153,10 +165,14 @@ class DownloadWorker(QThread):
                     self.progress.emit(100)
                     if index:
                         self.item_status.emit(index, "Converting")
-                    self.status.emit("Converting audio to MP3...")
+                    self.status.emit(
+                        "Converting audio to MP3..." if self.mode == MODE_AUDIO
+                        else "Finishing video file (MP4)...")
 
             def postprocessor_hook(data):
-                if data.get("status") == "finished":
+                if (data.get("status") == "finished"
+                        and data.get("postprocessor")
+                        == COMPLETION_POSTPROCESSOR[self.mode]):
                     info = data.get("info_dict") or {}
                     index = info.get("playlist_index") or 0
                     self.done_count += 1
@@ -166,42 +182,29 @@ class DownloadWorker(QThread):
                     self.overall.emit(self.done_count, int(total))
 
             bundle_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
-            options = {
-                "ffmpeg_location": str(bundle_dir),
-                "format": "bestaudio/best",
-                "outtmpl": os.path.join(
-                    self.folder, "%(playlist_index)03d - %(title).180B.%(ext)s"),
-                "noplaylist": False,
-                "ignoreerrors": True,
-                "windowsfilenames": True,
-                "trim_file_name": 180,
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": self.quality,
-                }],
-                "progress_hooks": [progress_hook],
-                "postprocessor_hooks": [postprocessor_hook],
-                "quiet": True,
-                "no_warnings": True,
-                "continuedl": True,
-                "retries": 5,
-                "fragment_retries": 5,
-            }
+            options = build_ydl_options(
+                self.mode, self.folder, self.quality, bundle_dir)
+            options["progress_hooks"] = [progress_hook]
+            options["postprocessor_hooks"] = [postprocessor_hook]
             self.status.emit("Reading playlist...")
             with yt_dlp.YoutubeDL(options) as ydl:
                 ydl.download([self.url])
             if self.cancel_requested:
-                record_history(self.url, self.folder, self.quality, "cancelled")
+                record_history(self.url, self.folder, self.quality,
+                               "cancelled", mode=self.mode)
                 self.finished_ok.emit("Download cancelled.")
             else:
                 record_history(self.url, self.folder, self.quality,
-                               f"finished ({self.done_count} files)")
+                               f"finished ({self.done_count} files)",
+                               mode=self.mode)
                 self.progress.emit(100)
+                kind = "MP3" if self.mode == MODE_AUDIO else "MP4 video"
                 self.finished_ok.emit(
-                    f"Finished. {self.done_count} MP3 file(s) saved in:\n{self.folder}")
+                    f"Finished. {self.done_count} {kind} file(s) saved in:"
+                    f"\n{self.folder}")
         except Exception as exc:
-            record_history(self.url, self.folder, self.quality, f"error: {exc}")
+            record_history(self.url, self.folder, self.quality,
+                           f"error: {exc}", mode=self.mode)
             self.failed.emit(str(exc))
 
 
@@ -209,11 +212,13 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
-        self.resize(820, 720)
+        self.resize(820, 790)
         self.worker = None
         self.info_worker = None
         self.total_items = 0
-        self.output_folder = str(Path.home() / "Music" / "Playlist MP3 Studio")
+        self.mode = MODE_AUDIO
+        self.folder_custom = False
+        self.output_folder = self.default_folder(MODE_AUDIO)
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -225,12 +230,33 @@ class MainWindow(QMainWindow):
         title.setObjectName("title")
         subtitle = QLabel(
             "MEEM ONLINE ACADEMY  •  Learn • Create • Innovate\n"
-            "Convert authorized playlist audio into separate, numbered MP3 files.")
+            "Save an authorized playlist as separate, numbered MP3 audio "
+            "files or MP4 video files.")
         subtitle.setObjectName("subtitle")
         layout.addWidget(title)
         layout.addWidget(subtitle)
 
-        url_group = QGroupBox("YouTube playlist")
+        mode_group = QGroupBox("Step 1 — What do you want to save?")
+        mode_layout = QHBoxLayout(mode_group)
+        self.audio_mode_button = QRadioButton(
+            "AUDIO\nSeparate MP3 file for every video")
+        self.video_mode_button = QRadioButton(
+            "VIDEO\nSeparate MP4 file for every video")
+        for button in (self.audio_mode_button, self.video_mode_button):
+            button.setObjectName("modeCard")
+        self.audio_mode_button.setChecked(True)
+        self.mode_buttons = QButtonGroup(self)
+        self.mode_buttons.addButton(self.audio_mode_button)
+        self.mode_buttons.addButton(self.video_mode_button)
+        self.audio_mode_button.toggled.connect(
+            lambda checked: checked and self.set_mode(MODE_AUDIO))
+        self.video_mode_button.toggled.connect(
+            lambda checked: checked and self.set_mode(MODE_VIDEO))
+        mode_layout.addWidget(self.audio_mode_button, 1)
+        mode_layout.addWidget(self.video_mode_button, 1)
+        layout.addWidget(mode_group)
+
+        url_group = QGroupBox("Step 2 — YouTube playlist")
         url_layout = QHBoxLayout(url_group)
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("Paste a playlist URL here")
@@ -253,7 +279,7 @@ class MainWindow(QMainWindow):
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         layout.addWidget(self.table, 1)
 
-        folder_group = QGroupBox("Save location")
+        folder_group = QGroupBox("Step 3 — Save location")
         folder_layout = QHBoxLayout(folder_group)
         self.folder_label = QLabel(self.output_folder)
         self.folder_label.setWordWrap(True)
@@ -267,16 +293,22 @@ class MainWindow(QMainWindow):
         layout.addWidget(folder_group)
 
         options = QHBoxLayout()
-        options.addWidget(QLabel("MP3 quality:"))
-        self.quality = QComboBox()
-        self.quality.addItems(["128 kbps", "192 kbps", "320 kbps"])
-        self.quality.setCurrentText("192 kbps")
-        options.addWidget(self.quality)
+        self.quality_label = QLabel("MP3 quality:")
+        options.addWidget(self.quality_label)
+        self.audio_quality = QComboBox()
+        self.audio_quality.addItems([f"{q} kbps" for q in AUDIO_QUALITIES])
+        self.audio_quality.setCurrentText("192 kbps")
+        options.addWidget(self.audio_quality)
+        self.video_quality = QComboBox()
+        self.video_quality.addItems(list(VIDEO_QUALITIES))
+        self.video_quality.setCurrentText("720p")
+        self.video_quality.setVisible(False)
+        options.addWidget(self.video_quality)
         options.addStretch()
         layout.addLayout(options)
 
         self.authorized = QCheckBox(
-            "I own these videos or have permission to download and convert their audio.")
+            "I own these videos or have permission to download them.")
         layout.addWidget(self.authorized)
 
         self.progress_bar = QProgressBar()
@@ -286,7 +318,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.status_label)
 
         buttons = QHBoxLayout()
-        self.start_button = QPushButton("Start conversion")
+        self.start_button = QPushButton("Start audio conversion")
         self.start_button.setObjectName("primary")
         self.start_button.clicked.connect(self.start_download)
         self.pause_button = QPushButton("Pause")
@@ -331,7 +363,33 @@ class MainWindow(QMainWindow):
             QProgressBar::chunk { background: #E8B84E; border-radius: 6px; }
             QLabel#note { color: #174875; font-size: 9pt; }
             QLabel#footer { color: #092B4D; font-weight: 700; qproperty-alignment: AlignCenter; }
+            QRadioButton#modeCard { background: white; border: 2px solid #E8B84E; border-radius: 10px; padding: 12px; font-weight: 700; color: #174875; }
+            QRadioButton#modeCard:checked { background: #123E69; color: white; border-color: #123E69; }
+            QRadioButton#modeCard::indicator { width: 18px; height: 18px; }
         """)
+
+    # ---------- mode ----------
+    @staticmethod
+    def default_folder(mode):
+        base = "Music" if mode == MODE_AUDIO else "Videos"
+        return str(Path.home() / base / "Playlist MP3 Studio")
+
+    def set_mode(self, mode):
+        self.mode = mode
+        is_audio = mode == MODE_AUDIO
+        self.quality_label.setText(
+            "MP3 quality:" if is_audio else "Video quality:")
+        self.audio_quality.setVisible(is_audio)
+        self.video_quality.setVisible(not is_audio)
+        self.start_button.setText(
+            "Start audio conversion" if is_audio else "Start video download")
+        if not self.folder_custom:
+            self.output_folder = self.default_folder(mode)
+            self.folder_label.setText(self.output_folder)
+        self.status_label.setText(
+            "Audio mode: every video becomes a separate MP3 file."
+            if is_audio else
+            "Video mode: every video becomes a separate MP4 file.")
 
     # ---------- helpers ----------
     def valid_url(self):
@@ -349,6 +407,7 @@ class MainWindow(QMainWindow):
             self, "Choose output folder", self.output_folder)
         if folder:
             self.output_folder = folder
+            self.folder_custom = True
             self.folder_label.setText(folder)
 
     def open_folder(self):
@@ -396,15 +455,23 @@ class MainWindow(QMainWindow):
                 "Please confirm that you own the content or have permission "
                 "to download it.")
             return
-        quality = self.quality.currentText().split()[0]
+        quality = (self.audio_quality.currentText().split()[0]
+                   if self.mode == MODE_AUDIO
+                   else self.video_quality.currentText())
         self.progress_bar.setValue(0)
-        self.log.append("Starting playlist processing...")
+        self.log.append(
+            f"Starting playlist processing ({self.mode} mode, {quality})...")
         self.start_button.setEnabled(False)
+        self.audio_mode_button.setEnabled(False)
+        self.video_mode_button.setEnabled(False)
+        self.audio_quality.setEnabled(False)
+        self.video_quality.setEnabled(False)
         self.pause_button.setEnabled(True)
         self.pause_button.setText("Pause")
         self.cancel_button.setEnabled(True)
         self.worker = DownloadWorker(url, self.output_folder, quality,
-                                     total_hint=self.total_items)
+                                     total_hint=self.total_items,
+                                     mode=self.mode)
         self.worker.progress.connect(self.progress_bar.setValue)
         self.worker.status.connect(self.status_label.setText)
         self.worker.item_status.connect(self.on_item_status)
@@ -441,6 +508,10 @@ class MainWindow(QMainWindow):
 
     def _reset_buttons(self):
         self.start_button.setEnabled(True)
+        self.audio_mode_button.setEnabled(True)
+        self.video_mode_button.setEnabled(True)
+        self.audio_quality.setEnabled(True)
+        self.video_quality.setEnabled(True)
         self.pause_button.setEnabled(False)
         self.pause_button.setText("Pause")
         self.cancel_button.setEnabled(False)
@@ -455,7 +526,7 @@ class MainWindow(QMainWindow):
         self.log.append("Error: " + message)
         self.status_label.setText("An error occurred")
         self._reset_buttons()
-        QMessageBox.critical(self, APP_NAME, "Conversion failed:\n" + message)
+        QMessageBox.critical(self, APP_NAME, "Download failed:\n" + message)
 
     def closeEvent(self, event):
         if self.worker and self.worker.isRunning():
