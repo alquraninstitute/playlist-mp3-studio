@@ -32,14 +32,14 @@ jobs:
       - name: Build EXE
         run: >
           python -m PyInstaller --noconfirm --clean --onefile --windowed
-          --name "Playlist MP3 Studio" --icon icon.ico --collect-all yt_dlp
+          --name "Playlist Converter" --icon icon.ico --collect-all yt_dlp
           --add-binary "tools/ffmpeg/bin/ffmpeg.exe;."
           --add-binary "tools/ffmpeg/bin/ffprobe.exe;."
           app.py
       - uses: actions/upload-artifact@v4
         with:
-          name: Playlist-MP3-Studio-Windows
-          path: dist/Playlist MP3 Studio.exe
+          name: Playlist-Converter-Windows
+          path: dist/Playlist Converter.exe
       - name: Publish EXE on Releases page
         shell: pwsh
         env:
@@ -49,6 +49,6 @@ jobs:
           $tag = "v$version"
           gh release view $tag *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag --title "Playlist MP3 Studio $tag" --notes "Audio (MP3) and Video (MP4) modes. Use only for videos you own or have permission to download. A Product by MEEM ONLINE ACADEMY"
+            gh release create $tag --title "Playlist Converter $tag" --notes "Audio (MP3) and Video (MP4) modes. Use only for videos you own or have permission to download. A Product by MEEM ONLINE ACADEMY"
           }
-          gh release upload $tag "dist/Playlist MP3 Studio.exe" --clobber
+          gh release upload $tag "dist/Playlist Converter.exe" --clobber
