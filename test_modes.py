@@ -8,7 +8,7 @@ from modes import (
     VIDEO_QUALITIES, build_ydl_options,
 )
 
-FOLDER = "C:\\Users\\Test\\Music\\Playlist Converter"
+FOLDER = "C:\\Users\\Test\\Music\\MEEM Converter"
 BUNDLE = "C:\\bundle"
 
 

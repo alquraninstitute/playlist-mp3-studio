@@ -1,33 +1,60 @@
-"""Playlist Converter — save an authorized playlist as MP3 audio or MP4 video.
+"""MEEM Converter — Multimedia Converter by MEEM ONLINE ACADEMY.
 
-Use only for videos you own or have explicit permission to download and
-convert. This app does not bypass DRM, private-video controls, or any other
-access restriction.
+Converters:
+  1. Playlist to MP3    — authorized playlist, one MP3 per video
+  2. Playlist to Video  — authorized playlist, one MP4 per video
+  3. Audio/Video to Audio — extract audio from a single file
+  4. Video to Video     — convert a video file to another format
+  5. Audio to Audio     — convert an audio file to another format
+
+Use only content you own or have explicit permission to download and
+convert. This app does not bypass DRM, private-video controls, or any
+other access restriction.
 """
 
 import os
+import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import threading
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QThread, QUrl, Signal
+from PySide6.QtCore import Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QFileDialog, QGroupBox,
-    QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar,
-    QPushButton, QRadioButton, QTableWidget, QTableWidgetItem, QTextEdit,
-    QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFileDialog, QGroupBox, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QMessageBox, QProgressBar, QPushButton,
+    QTableWidget, QTableWidgetItem, QTabWidget, QTextEdit, QVBoxLayout,
+    QWidget,
 )
 
+from converters import (
+    AUDIO_TO_AUDIO, BITRATES, EXTRACT_AUDIO, RESOLUTIONS, VIDEO_TO_VIDEO,
+    build_ffmpeg_command, default_output_path, formats_for, validate_source,
+)
 from modes import (
     AUDIO_QUALITIES, COMPLETION_POSTPROCESSOR, MODE_AUDIO, MODE_VIDEO,
     VIDEO_QUALITIES, build_ydl_options,
 )
 
-APP_NAME = "Playlist Converter"
-APP_VERSION = "1.2.0"
+APP_NAME = "MEEM Converter"
+APP_VERSION = "2.0.0"
+
+
+def bundle_dir() -> Path:
+    return Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+
+
+def find_tool(name: str) -> str:
+    """Bundled FFmpeg first, then the system PATH."""
+    exe = name + (".exe" if sys.platform.startswith("win") else "")
+    bundled = bundle_dir() / exe
+    if bundled.exists():
+        return str(bundled)
+    return shutil.which(name) or str(bundled)
 
 
 def history_db_path() -> Path:
@@ -58,6 +85,10 @@ def record_history(url: str, folder: str, quality: str, result: str,
     except Exception:
         pass  # history is optional; never block conversion
 
+
+# --------------------------------------------------------------------------
+# Playlist workers (yt-dlp)
+# --------------------------------------------------------------------------
 
 class InfoWorker(QThread):
     """Reads playlist information without downloading."""
@@ -181,9 +212,8 @@ class DownloadWorker(QThread):
                     total = self.total_hint or info.get("n_entries") or 0
                     self.overall.emit(self.done_count, int(total))
 
-            bundle_dir = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
             options = build_ydl_options(
-                self.mode, self.folder, self.quality, bundle_dir)
+                self.mode, self.folder, self.quality, bundle_dir())
             options["progress_hooks"] = [progress_hook]
             options["postprocessor_hooks"] = [postprocessor_hook]
             self.status.emit("Reading playlist...")
@@ -208,55 +238,136 @@ class DownloadWorker(QThread):
             self.failed.emit(str(exc))
 
 
-class MainWindow(QMainWindow):
-    def __init__(self):
+# --------------------------------------------------------------------------
+# Local file conversion worker (FFmpeg)
+# --------------------------------------------------------------------------
+
+_TIME_RE = re.compile(r"time=(\d+):(\d+):(\d+(?:\.\d+)?)")
+
+
+def probe_duration(source: str) -> float:
+    try:
+        result = subprocess.run(
+            [find_tool("ffprobe"), "-v", "error", "-show_entries",
+             "format=duration", "-of", "csv=p=0", source],
+            capture_output=True, text=True, timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        return float(result.stdout.strip())
+    except Exception:
+        return 0.0
+
+
+class ConvertWorker(QThread):
+    progress = Signal(int)
+    status = Signal(str)
+    finished_ok = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, kind, source, output, fmt, quality):
         super().__init__()
-        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
-        self.resize(820, 790)
+        self.kind = kind
+        self.source = source
+        self.output = output
+        self.fmt = fmt
+        self.quality = quality
+        self.process = None
+        self.cancel_requested = False
+
+    def cancel(self):
+        self.cancel_requested = True
+        if self.process and self.process.poll() is None:
+            self.process.terminate()
+
+    def run(self):
+        label = f"{self.kind}:{self.fmt} {self.quality}"
+        try:
+            os.makedirs(os.path.dirname(self.output) or ".", exist_ok=True)
+            command = build_ffmpeg_command(
+                self.kind, self.source, self.output, self.fmt, self.quality,
+                ffmpeg=find_tool("ffmpeg"))
+            duration = probe_duration(self.source)
+            self.status.emit(
+                f"Converting {os.path.basename(self.source)} to {self.fmt}...")
+            self.process = subprocess.Popen(
+                command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True, errors="replace",
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            tail = []
+            for line in self.process.stderr:
+                tail.append(line.rstrip())
+                del tail[:-12]
+                match = _TIME_RE.search(line)
+                if match and duration > 0:
+                    done = (int(match.group(1)) * 3600
+                            + int(match.group(2)) * 60
+                            + float(match.group(3)))
+                    self.progress.emit(
+                        max(0, min(99, int(done * 100 / duration))))
+            code = self.process.wait()
+            if self.cancel_requested:
+                self._remove_partial()
+                record_history(self.source, os.path.dirname(self.output),
+                               label, "cancelled", mode=self.kind)
+                self.finished_ok.emit("Conversion cancelled.")
+            elif code == 0 and os.path.exists(self.output):
+                record_history(self.source, os.path.dirname(self.output),
+                               label, "finished (1 file)", mode=self.kind)
+                self.progress.emit(100)
+                self.finished_ok.emit(
+                    f"Finished. Converted file saved:\n{self.output}")
+            else:
+                self._remove_partial()
+                detail = "\n".join(tail[-4:]) or f"FFmpeg exit code {code}"
+                record_history(self.source, os.path.dirname(self.output),
+                               label, f"error: {detail}", mode=self.kind)
+                self.failed.emit(
+                    "Conversion failed. The file may be damaged or in an "
+                    "unsupported format.\n" + detail)
+        except Exception as exc:
+            record_history(self.source, os.path.dirname(self.output),
+                           label, f"error: {exc}", mode=self.kind)
+            self.failed.emit(str(exc))
+
+    def _remove_partial(self):
+        try:
+            if os.path.exists(self.output):
+                os.remove(self.output)
+        except OSError:
+            pass
+
+
+# --------------------------------------------------------------------------
+# Converter pages
+# --------------------------------------------------------------------------
+
+class PlaylistPage(QWidget):
+    """Playlist to MP3 (audio) or Playlist to Video (MP4)."""
+
+    def __init__(self, mode, log):
+        super().__init__()
+        self.mode = mode
+        self.log = log
         self.worker = None
         self.info_worker = None
         self.total_items = 0
-        self.mode = MODE_AUDIO
         self.folder_custom = False
-        self.output_folder = self.default_folder(MODE_AUDIO)
+        base = "Music" if mode == MODE_AUDIO else "Videos"
+        self.output_folder = str(Path.home() / base / APP_NAME)
 
-        root = QWidget()
-        self.setCentralWidget(root)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(26, 22, 26, 22)
-        layout.setSpacing(12)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 10, 4, 4)
+        layout.setSpacing(10)
 
-        title = QLabel("Playlist Converter")
-        title.setObjectName("title")
-        subtitle = QLabel(
-            "MEEM ONLINE ACADEMY  •  Learn • Create • Innovate\n"
-            "Save an authorized playlist as separate, numbered MP3 audio "
-            "files or MP4 video files.")
-        subtitle.setObjectName("subtitle")
-        layout.addWidget(title)
-        layout.addWidget(subtitle)
+        intro = QLabel(
+            "Every video in the playlist becomes a separate, numbered MP3 file."
+            if mode == MODE_AUDIO else
+            "Every video in the playlist becomes a separate, numbered MP4 file.")
+        intro.setObjectName("subtitle")
+        layout.addWidget(intro)
 
-        mode_group = QGroupBox("Step 1 — What do you want to save?")
-        mode_layout = QHBoxLayout(mode_group)
-        self.audio_mode_button = QRadioButton(
-            "AUDIO\nSeparate MP3 file for every video")
-        self.video_mode_button = QRadioButton(
-            "VIDEO\nSeparate MP4 file for every video")
-        for button in (self.audio_mode_button, self.video_mode_button):
-            button.setObjectName("modeCard")
-        self.audio_mode_button.setChecked(True)
-        self.mode_buttons = QButtonGroup(self)
-        self.mode_buttons.addButton(self.audio_mode_button)
-        self.mode_buttons.addButton(self.video_mode_button)
-        self.audio_mode_button.toggled.connect(
-            lambda checked: checked and self.set_mode(MODE_AUDIO))
-        self.video_mode_button.toggled.connect(
-            lambda checked: checked and self.set_mode(MODE_VIDEO))
-        mode_layout.addWidget(self.audio_mode_button, 1)
-        mode_layout.addWidget(self.video_mode_button, 1)
-        layout.addWidget(mode_group)
-
-        url_group = QGroupBox("Step 2 — YouTube playlist")
+        url_group = QGroupBox("Step 1 — YouTube playlist")
         url_layout = QHBoxLayout(url_group)
         self.url_input = QLineEdit()
         self.url_input.setPlaceholderText("Paste a playlist URL here")
@@ -274,12 +385,12 @@ class MainWindow(QMainWindow):
         self.table.setHorizontalHeaderLabels(["#", "Title", "Length", "Status"])
         self.table.horizontalHeader().setStretchLastSection(True)
         self.table.setColumnWidth(0, 44)
-        self.table.setColumnWidth(1, 480)
+        self.table.setColumnWidth(1, 440)
         self.table.setColumnWidth(2, 70)
         self.table.setEditTriggers(QTableWidget.NoEditTriggers)
         layout.addWidget(self.table, 1)
 
-        folder_group = QGroupBox("Step 3 — Save location")
+        folder_group = QGroupBox("Step 2 — Save location")
         folder_layout = QHBoxLayout(folder_group)
         self.folder_label = QLabel(self.output_folder)
         self.folder_label.setWordWrap(True)
@@ -293,17 +404,16 @@ class MainWindow(QMainWindow):
         layout.addWidget(folder_group)
 
         options = QHBoxLayout()
-        self.quality_label = QLabel("MP3 quality:")
-        options.addWidget(self.quality_label)
-        self.audio_quality = QComboBox()
-        self.audio_quality.addItems([f"{q} kbps" for q in AUDIO_QUALITIES])
-        self.audio_quality.setCurrentText("192 kbps")
-        options.addWidget(self.audio_quality)
-        self.video_quality = QComboBox()
-        self.video_quality.addItems(list(VIDEO_QUALITIES))
-        self.video_quality.setCurrentText("720p")
-        self.video_quality.setVisible(False)
-        options.addWidget(self.video_quality)
+        options.addWidget(QLabel(
+            "MP3 quality:" if mode == MODE_AUDIO else "Video quality:"))
+        self.quality = QComboBox()
+        if mode == MODE_AUDIO:
+            self.quality.addItems([f"{q} kbps" for q in AUDIO_QUALITIES])
+            self.quality.setCurrentText("192 kbps")
+        else:
+            self.quality.addItems(list(VIDEO_QUALITIES))
+            self.quality.setCurrentText("720p")
+        options.addWidget(self.quality)
         options.addStretch()
         layout.addLayout(options)
 
@@ -312,13 +422,14 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.authorized)
 
         self.progress_bar = QProgressBar()
-        self.progress_bar.setValue(0)
         layout.addWidget(self.progress_bar)
         self.status_label = QLabel("Ready")
         layout.addWidget(self.status_label)
 
         buttons = QHBoxLayout()
-        self.start_button = QPushButton("Start audio conversion")
+        self.start_button = QPushButton(
+            "Start Playlist to MP3" if mode == MODE_AUDIO
+            else "Start Playlist to Video")
         self.start_button.setObjectName("primary")
         self.start_button.clicked.connect(self.start_download)
         self.pause_button = QPushButton("Pause")
@@ -332,65 +443,6 @@ class MainWindow(QMainWindow):
         buttons.addWidget(self.cancel_button)
         layout.addLayout(buttons)
 
-        self.log = QTextEdit()
-        self.log.setReadOnly(True)
-        self.log.setPlaceholderText("Activity details will appear here.")
-        self.log.setMaximumHeight(90)
-        layout.addWidget(self.log)
-
-        note = QLabel(
-            "Note: Use this app only for content you own or are authorized to "
-            "download. It does not bypass DRM, private-video controls, or other "
-            "access restrictions. Follow YouTube's Terms of Service and copyright law.")
-        note.setObjectName("note")
-        note.setWordWrap(True)
-        layout.addWidget(note)
-        footer = QLabel("A Product by MEEM ONLINE ACADEMY")
-        footer.setObjectName("footer")
-        layout.addWidget(footer)
-
-        self.setStyleSheet("""
-            QMainWindow, QWidget { background: #FBFAF6; color: #092B4D; font-family: Segoe UI; font-size: 10pt; }
-            QLabel#title { font-size: 25pt; font-weight: 700; color: #092B4D; }
-            QLabel#subtitle { color: #174875; font-size: 10.5pt; }
-            QGroupBox { border: 1px solid #E8B84E; border-radius: 10px; margin-top: 9px; padding: 12px; font-weight: 600; }
-            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
-            QLineEdit, QTextEdit, QComboBox, QTableWidget { background: white; border: 1px solid #E8B84E; border-radius: 7px; padding: 6px; }
-            QPushButton { background: #F7D889; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 600; }
-            QPushButton#primary { background: #123E69; color: white; }
-            QPushButton:disabled { color: #8a94a3; background: #eee9dc; }
-            QProgressBar { background: #eee9dc; border: 0; border-radius: 6px; height: 14px; text-align: center; }
-            QProgressBar::chunk { background: #E8B84E; border-radius: 6px; }
-            QLabel#note { color: #174875; font-size: 9pt; }
-            QLabel#footer { color: #092B4D; font-weight: 700; qproperty-alignment: AlignCenter; }
-            QRadioButton#modeCard { background: white; border: 2px solid #E8B84E; border-radius: 10px; padding: 12px; font-weight: 700; color: #174875; }
-            QRadioButton#modeCard:checked { background: #123E69; color: white; border-color: #123E69; }
-            QRadioButton#modeCard::indicator { width: 18px; height: 18px; }
-        """)
-
-    # ---------- mode ----------
-    @staticmethod
-    def default_folder(mode):
-        base = "Music" if mode == MODE_AUDIO else "Videos"
-        return str(Path.home() / base / "Playlist Converter")
-
-    def set_mode(self, mode):
-        self.mode = mode
-        is_audio = mode == MODE_AUDIO
-        self.quality_label.setText(
-            "MP3 quality:" if is_audio else "Video quality:")
-        self.audio_quality.setVisible(is_audio)
-        self.video_quality.setVisible(not is_audio)
-        self.start_button.setText(
-            "Start audio conversion" if is_audio else "Start video download")
-        if not self.folder_custom:
-            self.output_folder = self.default_folder(mode)
-            self.folder_label.setText(self.output_folder)
-        self.status_label.setText(
-            "Audio mode: every video becomes a separate MP3 file."
-            if is_audio else
-            "Video mode: every video becomes a separate MP4 file.")
-
     # ---------- helpers ----------
     def valid_url(self):
         url = self.url_input.text().strip()
@@ -398,7 +450,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, APP_NAME, "Please paste a playlist URL.")
             return None
         if not (url.startswith("https://") or url.startswith("http://")):
-            QMessageBox.warning(self, APP_NAME, "Please enter a valid http or https URL.")
+            QMessageBox.warning(self, APP_NAME,
+                                "Please enter a valid http or https URL.")
             return None
         return url
 
@@ -442,7 +495,8 @@ class MainWindow(QMainWindow):
     def on_info_failed(self, message):
         self.info_button.setEnabled(True)
         self.status_label.setText("Could not read playlist")
-        QMessageBox.critical(self, APP_NAME, "Could not read playlist:\n" + message)
+        QMessageBox.critical(self, APP_NAME,
+                             "Could not read playlist:\n" + message)
 
     # ---------- conversion ----------
     def start_download(self):
@@ -455,17 +509,14 @@ class MainWindow(QMainWindow):
                 "Please confirm that you own the content or have permission "
                 "to download it.")
             return
-        quality = (self.audio_quality.currentText().split()[0]
+        quality = (self.quality.currentText().split()[0]
                    if self.mode == MODE_AUDIO
-                   else self.video_quality.currentText())
+                   else self.quality.currentText())
         self.progress_bar.setValue(0)
         self.log.append(
             f"Starting playlist processing ({self.mode} mode, {quality})...")
         self.start_button.setEnabled(False)
-        self.audio_mode_button.setEnabled(False)
-        self.video_mode_button.setEnabled(False)
-        self.audio_quality.setEnabled(False)
-        self.video_quality.setEnabled(False)
+        self.quality.setEnabled(False)
         self.pause_button.setEnabled(True)
         self.pause_button.setText("Pause")
         self.cancel_button.setEnabled(True)
@@ -508,10 +559,7 @@ class MainWindow(QMainWindow):
 
     def _reset_buttons(self):
         self.start_button.setEnabled(True)
-        self.audio_mode_button.setEnabled(True)
-        self.video_mode_button.setEnabled(True)
-        self.audio_quality.setEnabled(True)
-        self.video_quality.setEnabled(True)
+        self.quality.setEnabled(True)
         self.pause_button.setEnabled(False)
         self.pause_button.setText("Pause")
         self.cancel_button.setEnabled(False)
@@ -528,10 +576,329 @@ class MainWindow(QMainWindow):
         self._reset_buttons()
         QMessageBox.critical(self, APP_NAME, "Download failed:\n" + message)
 
-    def closeEvent(self, event):
+
+class DropLabel(QLabel):
+    """File drop area: click is handled by the Choose button beside it."""
+    file_dropped = Signal(str)
+
+    def __init__(self, text):
+        super().__init__(text)
+        self.setObjectName("drop")
+        self.setAlignment(Qt.AlignCenter)
+        self.setWordWrap(True)
+        self.setMinimumHeight(86)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):
+        urls = event.mimeData().urls()
+        if urls:
+            self.file_dropped.emit(urls[0].toLocalFile())
+            event.acceptProposedAction()
+
+
+_LOCAL_PAGES = {
+    EXTRACT_AUDIO: (
+        "Take the sound out of one audio or video file and save it as audio.",
+        "Audio / Video files (*.mp3 *.wav *.m4a *.ogg *.flac *.aac *.opus "
+        "*.wma *.mp4 *.mkv *.webm *.mov *.avi *.wmv *.m4v *.mpg *.mpeg "
+        "*.3gp *.ts);;All files (*.*)",
+        "Music",
+    ),
+    VIDEO_TO_VIDEO: (
+        "Convert one video file into another video format.",
+        "Video files (*.mp4 *.mkv *.webm *.mov *.avi *.wmv *.flv *.m4v "
+        "*.mpg *.mpeg *.3gp *.ts *.mts *.vob);;All files (*.*)",
+        "Videos",
+    ),
+    AUDIO_TO_AUDIO: (
+        "Convert one audio file into another audio format.",
+        "Audio files (*.mp3 *.wav *.m4a *.ogg *.flac *.aac *.opus *.wma "
+        "*.aiff *.amr);;All files (*.*)",
+        "Music",
+    ),
+}
+
+
+class LocalFilePage(QWidget):
+    """Single-file converters: extract audio, video-to-video, audio-to-audio."""
+
+    def __init__(self, kind, log):
+        super().__init__()
+        self.kind = kind
+        self.log = log
+        self.worker = None
+        self.source = ""
+        intro_text, self.file_filter, base = _LOCAL_PAGES[kind]
+        self.output_folder = str(Path.home() / base / APP_NAME)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(4, 10, 4, 4)
+        layout.setSpacing(10)
+
+        intro = QLabel(intro_text)
+        intro.setObjectName("subtitle")
+        layout.addWidget(intro)
+
+        file_group = QGroupBox("Step 1 — Choose your file")
+        file_layout = QVBoxLayout(file_group)
+        self.drop = DropLabel(
+            "Drag and drop your file here\nor use the Choose file button below")
+        self.drop.file_dropped.connect(self.set_source)
+        file_layout.addWidget(self.drop)
+        row = QHBoxLayout()
+        self.file_label = QLabel("No file chosen")
+        self.file_label.setWordWrap(True)
+        choose = QPushButton("Choose file")
+        choose.clicked.connect(self.choose_file)
+        row.addWidget(self.file_label, 1)
+        row.addWidget(choose)
+        file_layout.addLayout(row)
+        layout.addWidget(file_group)
+
+        folder_group = QGroupBox("Step 2 — Save location")
+        folder_layout = QHBoxLayout(folder_group)
+        self.folder_label = QLabel(self.output_folder)
+        self.folder_label.setWordWrap(True)
+        browse = QPushButton("Choose folder")
+        browse.clicked.connect(self.choose_folder)
+        open_btn = QPushButton("Open folder")
+        open_btn.clicked.connect(self.open_folder)
+        folder_layout.addWidget(self.folder_label, 1)
+        folder_layout.addWidget(browse)
+        folder_layout.addWidget(open_btn)
+        layout.addWidget(folder_group)
+
+        options = QHBoxLayout()
+        options.addWidget(QLabel("Convert to:"))
+        self.format_box = QComboBox()
+        self.format_box.addItems(list(formats_for(kind)))
+        options.addWidget(self.format_box)
+        self.quality_label = QLabel(
+            "Resolution:" if kind == VIDEO_TO_VIDEO else "Quality:")
+        options.addWidget(self.quality_label)
+        self.quality_box = QComboBox()
+        if kind == VIDEO_TO_VIDEO:
+            self.quality_box.addItems(list(RESOLUTIONS))
+            self.quality_box.setCurrentText("Original")
+        else:
+            self.quality_box.addItems([f"{b} kbps" for b in BITRATES])
+            self.quality_box.setCurrentText("192 kbps")
+        options.addWidget(self.quality_box)
+        options.addStretch()
+        layout.addLayout(options)
+        self.format_box.currentTextChanged.connect(self._format_changed)
+        self._format_changed(self.format_box.currentText())
+
+        note = QLabel(
+            "Note: Convert only files you own or have permission to use.")
+        note.setObjectName("note")
+        layout.addWidget(note)
+
+        self.progress_bar = QProgressBar()
+        layout.addWidget(self.progress_bar)
+        self.status_label = QLabel("Ready")
+        layout.addWidget(self.status_label)
+
+        buttons = QHBoxLayout()
+        self.start_button = QPushButton("Start conversion")
+        self.start_button.setObjectName("primary")
+        self.start_button.clicked.connect(self.start_conversion)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setEnabled(False)
+        self.cancel_button.clicked.connect(self.cancel_conversion)
+        buttons.addWidget(self.start_button)
+        buttons.addWidget(self.cancel_button)
+        layout.addLayout(buttons)
+        layout.addStretch()
+
+    def _format_changed(self, fmt):
+        # WAV and FLAC are lossless; bitrate does not apply.
+        lossless = fmt in ("WAV", "FLAC")
+        self.quality_box.setEnabled(not lossless)
+        self.quality_label.setEnabled(not lossless)
+
+    def choose_file(self):
+        start = os.path.dirname(self.source) if self.source else str(Path.home())
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Choose file", start, self.file_filter)
+        if path:
+            self.set_source(path)
+
+    def set_source(self, path):
+        try:
+            validate_source(self.kind, path)
+        except ValueError as exc:
+            QMessageBox.warning(self, APP_NAME, str(exc))
+            return
+        if not os.path.isfile(path):
+            QMessageBox.warning(self, APP_NAME, "That file does not exist.")
+            return
+        self.source = path
+        size_mb = os.path.getsize(path) / (1024 * 1024)
+        self.file_label.setText(f"{os.path.basename(path)}  ({size_mb:.1f} MB)")
+        self.drop.setText(f"Selected:\n{os.path.basename(path)}")
+        self.status_label.setText("Ready")
+
+    def choose_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "Choose output folder", self.output_folder)
+        if folder:
+            self.output_folder = folder
+            self.folder_label.setText(folder)
+
+    def open_folder(self):
+        Path(self.output_folder).mkdir(parents=True, exist_ok=True)
+        QDesktopServices.openUrl(QUrl.fromLocalFile(self.output_folder))
+
+    def start_conversion(self):
+        if not self.source:
+            QMessageBox.warning(self, APP_NAME, "Please choose a file first.")
+            return
+        fmt = self.format_box.currentText()
+        quality = (self.quality_box.currentText()
+                   if self.kind == VIDEO_TO_VIDEO
+                   else self.quality_box.currentText().split()[0])
+        output = default_output_path(
+            self.kind, self.source, self.output_folder, fmt)
+        self.progress_bar.setValue(0)
+        self.log.append(
+            f"Converting {os.path.basename(self.source)} to {fmt} ({quality})...")
+        self.start_button.setEnabled(False)
+        self.cancel_button.setEnabled(True)
+        self.worker = ConvertWorker(
+            self.kind, self.source, output, fmt, quality)
+        self.worker.progress.connect(self.progress_bar.setValue)
+        self.worker.status.connect(self.status_label.setText)
+        self.worker.finished_ok.connect(self.on_success)
+        self.worker.failed.connect(self.on_failure)
+        self.worker.start()
+
+    def cancel_conversion(self):
         if self.worker and self.worker.isRunning():
             self.worker.cancel()
-            self.worker.wait(3000)
+            self.status_label.setText("Cancelling...")
+
+    def _reset_buttons(self):
+        self.start_button.setEnabled(True)
+        self.cancel_button.setEnabled(False)
+
+    def on_success(self, message):
+        self.log.append(message)
+        self.status_label.setText("Finished")
+        self._reset_buttons()
+        QMessageBox.information(self, APP_NAME, message)
+
+    def on_failure(self, message):
+        self.log.append("Error: " + message)
+        self.status_label.setText("An error occurred")
+        self._reset_buttons()
+        QMessageBox.critical(self, APP_NAME, message)
+
+
+# --------------------------------------------------------------------------
+# Main window: MEEM Converter / Multimedia Converter with converter tags
+# --------------------------------------------------------------------------
+
+class MainWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle(f"{APP_NAME} {APP_VERSION}")
+        self.resize(880, 860)
+
+        root = QWidget()
+        self.setCentralWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(26, 20, 26, 18)
+        layout.setSpacing(10)
+
+        # MEEM ONLINE ACADEMY branding header
+        brand = QLabel("MEEM ONLINE ACADEMY")
+        brand.setObjectName("brand")
+        layout.addWidget(brand)
+        title = QLabel("Multimedia Converter")
+        title.setObjectName("title")
+        layout.addWidget(title)
+        subtitle = QLabel(
+            "Learn • Create • Innovate\n"
+            "Choose a converter below — playlist, audio and video, "
+            "all in one place.")
+        subtitle.setObjectName("subtitle")
+        layout.addWidget(subtitle)
+
+        self.log = QTextEdit()
+        self.log.setReadOnly(True)
+        self.log.setPlaceholderText("Activity details will appear here.")
+        self.log.setMaximumHeight(78)
+
+        # Converter tags: select a tag, its converter appears below.
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("converterTabs")
+        self.pages = [
+            PlaylistPage(MODE_AUDIO, self.log),
+            PlaylistPage(MODE_VIDEO, self.log),
+            LocalFilePage(EXTRACT_AUDIO, self.log),
+            LocalFilePage(VIDEO_TO_VIDEO, self.log),
+            LocalFilePage(AUDIO_TO_AUDIO, self.log),
+        ]
+        for page, tag in zip(self.pages, [
+                "Playlist → MP3",
+                "Playlist → Video",
+                "Audio/Video → Audio",
+                "Video → Video",
+                "Audio → Audio",
+        ]):
+            self.tabs.addTab(page, tag)
+        layout.addWidget(self.tabs, 1)
+
+        layout.addWidget(self.log)
+
+        note = QLabel(
+            "Note: Use this app only for content you own or are authorized to "
+            "download and convert. It does not bypass DRM, private-video "
+            "controls, or other access restrictions. Follow YouTube's Terms "
+            "of Service and copyright law.")
+        note.setObjectName("note")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        footer = QLabel("A Product by MEEM ONLINE ACADEMY")
+        footer.setObjectName("footer")
+        layout.addWidget(footer)
+
+        self.setStyleSheet("""
+            QMainWindow, QWidget { background: #FBFAF6; color: #092B4D; font-family: Segoe UI; font-size: 10pt; }
+            QLabel#brand { font-size: 12pt; font-weight: 800; color: #B8860B; letter-spacing: 2px; }
+            QLabel#title { font-size: 26pt; font-weight: 700; color: #092B4D; }
+            QLabel#subtitle { color: #174875; font-size: 10.5pt; }
+            QGroupBox { border: 1px solid #E8B84E; border-radius: 10px; margin-top: 9px; padding: 12px; font-weight: 600; }
+            QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 5px; }
+            QLineEdit, QTextEdit, QComboBox, QTableWidget { background: white; border: 1px solid #E8B84E; border-radius: 7px; padding: 6px; }
+            QPushButton { background: #F7D889; border: 0; border-radius: 8px; padding: 10px 16px; font-weight: 600; }
+            QPushButton#primary { background: #123E69; color: white; }
+            QPushButton:disabled { color: #8a94a3; background: #eee9dc; }
+            QProgressBar { background: #eee9dc; border: 0; border-radius: 6px; height: 14px; text-align: center; }
+            QProgressBar::chunk { background: #E8B84E; border-radius: 6px; }
+            QLabel#note { color: #174875; font-size: 9pt; }
+            QLabel#footer { color: #092B4D; font-weight: 700; qproperty-alignment: AlignCenter; }
+            QLabel#drop { background: white; border: 2px dashed #E8B84E; border-radius: 10px; padding: 14px; color: #174875; font-weight: 600; }
+            QTabWidget::pane { border: 1px solid #E8B84E; border-radius: 10px; background: #FBFAF6; top: -1px; }
+            QTabBar::tab { background: white; color: #174875; border: 1px solid #E8B84E;
+                           border-bottom: 0; border-top-left-radius: 10px;
+                           border-top-right-radius: 10px; padding: 9px 14px;
+                           margin-right: 4px; font-weight: 700; }
+            QTabBar::tab:selected { background: #123E69; color: white; border-color: #123E69; }
+            QTabBar::tab:hover:!selected { background: #F7D889; }
+        """)
+
+    def closeEvent(self, event):
+        for page in self.pages:
+            worker = getattr(page, "worker", None)
+            if worker and worker.isRunning():
+                worker.cancel()
+                worker.wait(3000)
         super().closeEvent(event)
 
 
