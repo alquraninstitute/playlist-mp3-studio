@@ -1,4 +1,4 @@
-"""Playlist MP3 Studio — save an authorized playlist as MP3 audio or MP4 video.
+"""Playlist Converter — save an authorized playlist as MP3 audio or MP4 video.
 
 Use only for videos you own or have explicit permission to download and
 convert. This app does not bypass DRM, private-video controls, or any other
@@ -26,8 +26,8 @@ from modes import (
     VIDEO_QUALITIES, build_ydl_options,
 )
 
-APP_NAME = "Playlist MP3 Studio"
-APP_VERSION = "1.1.0"
+APP_NAME = "Playlist Converter"
+APP_VERSION = "1.2.0"
 
 
 def history_db_path() -> Path:
@@ -226,7 +226,7 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(26, 22, 26, 22)
         layout.setSpacing(12)
 
-        title = QLabel("Playlist MP3 Studio")
+        title = QLabel("Playlist Converter")
         title.setObjectName("title")
         subtitle = QLabel(
             "MEEM ONLINE ACADEMY  •  Learn • Create • Innovate\n"
@@ -372,7 +372,7 @@ class MainWindow(QMainWindow):
     @staticmethod
     def default_folder(mode):
         base = "Music" if mode == MODE_AUDIO else "Videos"
-        return str(Path.home() / base / "Playlist MP3 Studio")
+        return str(Path.home() / base / "Playlist Converter")
 
     def set_mode(self, mode):
         self.mode = mode

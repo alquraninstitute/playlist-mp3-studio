@@ -8,7 +8,7 @@ from modes import (
     VIDEO_QUALITIES, build_ydl_options,
 )
 
-FOLDER = "C:\\Users\\Test\\Music\\Playlist MP3 Studio"
+FOLDER = "C:\\Users\\Test\\Music\\Playlist Converter"
 BUNDLE = "C:\\bundle"
 
 

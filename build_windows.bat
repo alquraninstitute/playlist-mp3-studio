@@ -17,7 +17,7 @@ if not exist "tools\ffmpeg\bin\ffmpeg.exe" (
 )
 
 echo [3/4] Building Windows executable...
-py -m PyInstaller --noconfirm --clean --onefile --windowed --name "Playlist MP3 Studio" --icon icon.ico ^
+py -m PyInstaller --noconfirm --clean --onefile --windowed --name "Playlist Converter" --icon icon.ico ^
   --collect-all yt_dlp ^
   --add-binary "tools\ffmpeg\bin\ffmpeg.exe;." ^
   --add-binary "tools\ffmpeg\bin\ffprobe.exe;." ^
@@ -25,7 +25,7 @@ py -m PyInstaller --noconfirm --clean --onefile --windowed --name "Playlist MP3 
 if errorlevel 1 goto :error
 
 echo [4/4] Build complete.
-echo Your EXE is in: dist\Playlist MP3 Studio.exe
+echo Your EXE is in: dist\Playlist Converter.exe
 pause
 exit /b 0
 

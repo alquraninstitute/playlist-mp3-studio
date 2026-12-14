@@ -1,4 +1,4 @@
-# Playlist MP3 Studio
+# Playlist Converter
 
 A Windows desktop application that saves an authorized playlist in two
 separate modes: **Audio** (a separate MP3 file for every video) or
@@ -27,6 +27,11 @@ separate modes: **Audio** (a separate MP3 file for every video) or
 ## Important
 Use only videos you own or have explicit permission to download and convert. Follow YouTube's Terms of Service and applicable copyright law. This app does not bypass DRM, private-video controls, or other access restrictions. Some content may not be downloadable.
 
+## Version 1.2.0 (14 December 2026)
+- Renamed from "Playlist MP3 Studio" to **Playlist Converter** — because
+  the playlist can now come out as audio or video, not MP3 only.
+- EXE is now `Playlist Converter.exe`. Audio/Video modes unchanged.
+
 ## Version 1.1.0 (14 December 2026)
 - New: separate **Audio** and **Video** options at the top of the window.
 - Video mode downloads each playlist entry as its own MP4 file with a
@@ -46,7 +51,7 @@ You need Windows 10/11 and Python 3.10 or newer.
 1. Install Python from https://www.python.org/downloads/ and enable **Add Python to PATH**.
 2. Extract this project folder.
 3. Double-click `build_windows.bat`.
-4. When it finishes, find the app at `dist\Playlist MP3 Studio.exe`.
+4. When it finishes, find the app at `dist\Playlist Converter.exe`.
 
 The build script downloads a Windows FFmpeg release from the official BtbN GitHub release repository and bundles the FFmpeg executables into the app. Internet access is required for the first build.
 
@@ -59,8 +64,8 @@ py app.py
 
 ## Build the EXE without a Windows PC (GitHub Actions)
 Push this folder to a GitHub repository, open the **Actions** tab, run
-**Build Windows EXE**, then download the `Playlist-MP3-Studio-Windows`
-artifact — it contains `Playlist MP3 Studio.exe`. The workflow also
+**Build Windows EXE**, then download the `Playlist-Converter-Windows`
+artifact — it contains `Playlist Converter.exe`. The workflow also
 publishes the EXE on the repository's Releases page.
 
 ## Troubleshooting

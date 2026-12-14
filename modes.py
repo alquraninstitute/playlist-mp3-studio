@@ -1,4 +1,4 @@
-"""Audio / Video mode definitions for Playlist MP3 Studio.
+"""Audio / Video mode definitions for Playlist Converter.
 
 Pure logic only (no Qt, no yt-dlp import) so it can be unit-tested anywhere.
 Use only for videos you own or have explicit permission to download.
